@@ -100,7 +100,7 @@
 // --- Battery ADC Monitoring (ADC1_CH7, safe with BLE) ---
 #define ENABLE_BATTERY_MONITOR 1
 #define PIN_VBAT_SENSE        35   // GPIO 35 (ADC1_CH7) voltage divider (Input-only)
-#define VBAT_DIVIDER_RATIO    2.0f // R1=100k, R2=100k resistor divider
+#define VBAT_DIVIDER_RATIO    4.3f // R1=100k, R2=100k resistor divider
 #define VBAT_MIN_VALID        2.80f// Minimum valid battery voltage (filters floating pin on USB)
 #define VBAT_LOW_THRESHOLD    3.40f// Low battery cut-off warning (V)
 #define VBAT_CRITICAL_THRESHOLD 3.20f// Critical battery threshold (V)
