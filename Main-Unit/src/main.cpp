@@ -92,18 +92,21 @@
 #define PIN_SPI_MISO         19
 #define PIN_SPI_CLK          18
 #define PIN_SD_CS             5
+#define PIN_SD_CD            33   // GPIO 33 (SD_CD_N: active-LOW when MicroSD inserted)
 
 // --- HMI ---
 #define PIN_BUTTON            4   // Tactile push-button (active-low, internal pull-up)
 #define PIN_LED_STATUS        2   // On-board LED for status indication
 
-// --- Battery ADC Monitoring (ADC1_CH7, safe with BLE) ---
+// --- Battery ADC Monitoring (2S Li-ion/Li-Po pack: nominal 7.4V, max 8.4V) ---
 #define ENABLE_BATTERY_MONITOR 1
-#define PIN_VBAT_SENSE        35   // GPIO 35 (ADC1_CH7) voltage divider (Input-only)
-#define VBAT_DIVIDER_RATIO    4.3f // R1=100k, R2=100k resistor divider
-#define VBAT_MIN_VALID        2.80f// Minimum valid battery voltage (filters floating pin on USB)
-#define VBAT_LOW_THRESHOLD    3.40f// Low battery cut-off warning (V)
-#define VBAT_CRITICAL_THRESHOLD 3.20f// Critical battery threshold (V)
+#define PIN_VBAT_SENSE        35    // GPIO 35 (ADC1_CH7) voltage divider (Input-only)
+#define VBAT_DIVIDER_RATIO    4.30f // R21=330k (1%), R22=100k (1%) -> (330k+100k)/100k = 4.30
+#define VBAT_MIN_VALID        5.50f // Minimum valid battery voltage (filters floating pin on USB)
+#define VBAT_LOW_THRESHOLD    6.60f // Low battery cut-off warning for 2S pack (3.30V per cell)
+#define VBAT_CRITICAL_THRESHOLD 6.40f // Critical battery threshold for 2S pack (3.20V per cell)
+#define VBAT_FULL_VOLTAGE     8.40f // Fully charged 2S pack (4.20V per cell)
+#define VBAT_EMPTY_VOLTAGE    6.60f // Empty threshold for 0% display (3.30V per cell)
 
 // --- GPS Module (u-blox NEO-6M via UART2) ---
 #define PIN_GPS_RX           16   // ESP32 RX2 connected to GPS TX
@@ -485,12 +488,12 @@ static float readBatteryVoltage() {
 
 /**
  * @brief Convert measured battery voltage to estimated charge percentage (0-100%).
- *        Assumes standard single-cell Li-Ion (3.40V = 0%, 4.20V = 100%).
+ *        Assumes 2S Li-Ion/Li-Po pack (6.60V = 0%, 8.40V = 100%).
  */
 static uint8_t calculateBatteryPercentage(float vbat) {
-    if (vbat >= 4.20f) return 100;
-    if (vbat <= 3.40f) return 0;
-    float pct = ((vbat - 3.40f) / (4.20f - 3.40f)) * 100.0f;
+    if (vbat >= VBAT_FULL_VOLTAGE) return 100;
+    if (vbat <= VBAT_EMPTY_VOLTAGE) return 0;
+    float pct = ((vbat - VBAT_EMPTY_VOLTAGE) / (VBAT_FULL_VOLTAGE - VBAT_EMPTY_VOLTAGE)) * 100.0f;
     return (uint8_t)pct;
 }
 #endif
@@ -913,56 +916,80 @@ static void vTaskGPS(void *pvParameters) {
 }
 
 // =============================================================================
-// SD CARD RE-INITIALISATION HELPER
+// SD CARD HARDWARE CARD-DETECT (GPIO 33) & MOUNT HELPERS
 // =============================================================================
-static bool sd_reinit(void) {
+static volatile bool s_sdCdChanged = false;
+
+static inline bool sd_isCardPresent() {
+    return (digitalRead(PIN_SD_CD) == LOW);
+}
+
+static void IRAM_ATTR isrSDCardDetect() {
+    s_sdCdChanged = true;
+}
+
+static void sd_ensureCsvHeader() {
+    const char *csvPath = "/dosimeter.csv";
+    const char *headerStr = "timestamp,ahwx,ahwy,ahwz,ahv,awx,awy,awz,av,lat,lon,speed_kmh,altitudeMM,hdop,satellites,ageMs,fix_valid";
+    bool needHeader = !SD.exists(csvPath);
+    if (!needHeader) {
+        File checkF = SD.open(csvPath, FILE_READ);
+        if (checkF) {
+            if (checkF.size() == 0) needHeader = true;
+            checkF.close();
+        }
+    }
+    if (needHeader) {
+        File f = SD.open(csvPath, FILE_WRITE);
+        if (f) {
+            f.println(headerStr);
+            f.close();
+        }
+    }
+}
+
+static bool sd_mount(void) {
+    if (!sd_isCardPresent()) {
+        sdOK = false;
+        return false;
+    }
     if (xSemaphoreTake(xMutexSD, pdMS_TO_TICKS(100)) == pdTRUE) {
         SD.end();
         pinMode(PIN_SD_CS, OUTPUT);
         digitalWrite(PIN_SD_CS, HIGH);
         pinMode(PIN_SPI_MISO, INPUT_PULLUP);
-        
+
         sdOK = SD.begin(PIN_SD_CS, SPI, 4000000);
         if (!sdOK) {
             sdOK = SD.begin(PIN_SD_CS, SPI, 1000000);
         }
         if (sdOK) {
-            const char *csvPath = "/dosimeter.csv";
-            const char *headerStr = "timestamp,ahwx,ahwy,ahwz,ahv,awx,awy,awz,av,lat,lon,speed_kmh,altitudeMM,hdop,satellites,ageMs,fix_valid";
-            bool needHeader = !SD.exists(csvPath);
-            if (!needHeader) {
-                File checkF = SD.open(csvPath, FILE_READ);
-                if (checkF) {
-                    if (checkF.size() == 0) needHeader = true;
-                    checkF.close();
-                }
-            }
-            if (needHeader) {
-                File f = SD.open(csvPath, FILE_WRITE);
-                if (f) {
-                    f.println(headerStr);
-                    f.close();
-                }
-            }
+            sd_ensureCsvHeader();
         }
         xSemaphoreGive(xMutexSD);
     }
     return sdOK;
 }
 
+static void sd_unmount(void) {
+    if (xSemaphoreTake(xMutexSD, pdMS_TO_TICKS(100)) == pdTRUE) {
+        SD.end();
+        sdOK = false;
+        xSemaphoreGive(xMutexSD);
+    } else {
+        sdOK = false;
+    }
+}
+
 /**
- * @brief  Data Logger task — Core 1, Priority 3.
+ * @brief  Data Logger task — Core 1, Priority 2.
  *
  *         Runs at 1 Hz. Non-blocking queue receives aggregate all available
  *         HAV and WBV epoch results, reads the RTC for a precise timestamp,
  *         and appends structured CSV records to the SD card.
  *
- *         CSV format:
- *         timestamp,ahwx,ahwy,ahwz,ahv,awx,awy,awz,av
- *
  *         Fail-safe: The file is closed (flushed) after every write batch.
- *         This prevents data loss on unexpected power loss.
- *         If writing fails 3 consecutive times, unmounts SD and transitions to SYS_ERROR.
+ *         Card presence is monitored via hardware Card-Detect interrupt (GPIO 33).
  */
 static void vTaskDataLogger(void *pvParameters) {
     static const char *TAG = "LOGGER";
@@ -981,25 +1008,9 @@ static void vTaskDataLogger(void *pvParameters) {
     LOG_I(TAG, "Data logger task started on Core %d", xPortGetCoreID());
 
     // ── SD Card Initialisation ────────────────────────────────────────────────
-    if (sdOK) {
+    if (sd_isCardPresent() && sdOK) {
         if (xSemaphoreTake(xMutexSD, pdMS_TO_TICKS(50)) == pdTRUE) {
-            const char *csvPath = "/dosimeter.csv";
-            const char *headerStr = "timestamp,ahwx,ahwy,ahwz,ahv,awx,awy,awz,av,lat,lon,speed_kmh,altitudeMM,hdop,satellites,ageMs,fix_valid";
-            bool needHeader = !SD.exists(csvPath);
-            if (!needHeader) {
-                File checkF = SD.open(csvPath, FILE_READ);
-                if (checkF) {
-                    if (checkF.size() == 0) needHeader = true;
-                    checkF.close();
-                }
-            }
-            if (needHeader) {
-                File f = SD.open(csvPath, FILE_WRITE);
-                if (f) {
-                    f.println(headerStr);
-                    f.close();
-                }
-            }
+            sd_ensureCsvHeader();
             xSemaphoreGive(xMutexSD);
         }
     }
@@ -1008,7 +1019,10 @@ static void vTaskDataLogger(void *pvParameters) {
         vTaskDelayUntil(&xLastWakeTime, xPeriod);
 
         const SystemState_t state = getSystemState();
-        if (state != SYS_LOGGING) continue;
+        if (state != SYS_LOGGING) {
+            sdFailCount = 0;
+            continue;
+        }
 
         // ── Non-blocking queue drain ──────────────────────────────────────────
         // Drain all available HAV epochs (non-blocking, timeout = 0)
@@ -1047,32 +1061,18 @@ static void vTaskDataLogger(void *pvParameters) {
                 gpsSnap.fixValid   = false;
             }
 
-            if (sdOK) {
+            if (sd_isCardPresent() && sdOK) {
                 // Take mutex to guard SPI bus if other tasks use SPI
                 if (xSemaphoreTake(xMutexSD, pdMS_TO_TICKS(50)) == pdTRUE) {
                     const char *csvPath = "/dosimeter.csv";
                     const char *headerStr = "timestamp,ahwx,ahwy,ahwz,ahv,awx,awy,awz,av,lat,lon,speed_kmh,altitudeMM,hdop,satellites,ageMs,fix_valid";
 
-                    // Ensure CSV header exists if file was newly created or empty
-                    bool needHeader = !SD.exists(csvPath);
-                    if (!needHeader) {
-                        File checkF = SD.open(csvPath, FILE_READ);
-                        if (checkF) {
-                            if (checkF.size() == 0) needHeader = true;
-                            checkF.close();
-                        }
-                    }
-                    if (needHeader) {
-                        File fH = SD.open(csvPath, FILE_WRITE);
-                        if (fH) {
-                            fH.println(headerStr);
-                            fH.close();
-                        }
-                    }
-
                     File f = SD.open(csvPath, FILE_APPEND);
                     if (f) {
                         sdFailCount = 0; // Reset fail count on success
+                        if (f.size() == 0) {
+                            f.println(headerStr);
+                        }
                         // Compose CSV line with ISO vibration + geospatial metrics
                         char line[256];
                         snprintf(line, sizeof(line),
@@ -1096,7 +1096,7 @@ static void vTaskDataLogger(void *pvParameters) {
                                  gpsSnap.fixValid ? 1 : 0);
                         f.println(line);
                         f.close();  // Fail-safe flush on every write
-                    } else { 
+                    } else {
                         sdFailCount++;
                         LOG_E(TAG, "Cannot open CSV file for logging! (Fail %u/3)", sdFailCount);
                         if (sdFailCount >= 3) {
@@ -1104,6 +1104,7 @@ static void vTaskDataLogger(void *pvParameters) {
                             sdOK = false;
                             SD.end(); // Unmount filesystem to stop SPI timeouts and bus spam
                             setSystemState(SYS_ERROR);
+                            sdFailCount = 0;
                         }
                     }
                     xSemaphoreGive(xMutexSD);
@@ -1184,8 +1185,11 @@ static void vTaskHMIAndController(void *pvParameters) {
     // ── OLED sub-rate counter and screen-saver timer ──────────────────────────
     uint32_t oledTickCounter   = 0;
     uint32_t lastActivityMs    = millis();
-    uint32_t lastSdCheckMs     = 0;
     bool     screenSaverActive = false;
+
+    // ── Hardware SD Card-Detect debounce state ────────────────────────────────
+    bool     sdCdDebouncePending = false;
+    uint32_t sdCdEventMs         = 0;
 
     TickType_t xLastWakeTime = xTaskGetTickCount();
     const TickType_t xPeriod = pdMS_TO_TICKS(HMI_PERIOD_MS); // 100 ms
@@ -1196,6 +1200,33 @@ static void vTaskHMIAndController(void *pvParameters) {
         vTaskDelayUntil(&xLastWakeTime, xPeriod);
 
         const uint32_t now = millis();
+
+        // ════════════════════════════════════════════════════════════════════
+        // 0. HARDWARE SD CARD-DETECT INTERRUPT PROCESSING (50 ms debounce)
+        // ════════════════════════════════════════════════════════════════════
+        if (s_sdCdChanged) {
+            s_sdCdChanged       = false;
+            sdCdDebouncePending = true;
+            sdCdEventMs         = now;
+        }
+        if (sdCdDebouncePending && (now - sdCdEventMs >= BUTTON_DEBOUNCE_MS)) {
+            sdCdDebouncePending = false;
+            const bool cardPresent = sd_isCardPresent();
+            if (!cardPresent && sdOK) {
+                sd_unmount();
+                LOG_W(TAG, "SD Card physically removed (CD=HIGH). Unmounted.");
+                if (getSystemState() == SYS_LOGGING) {
+                    setSystemState(SYS_ERROR);
+                    LOG_E(TAG, "FSM: LOGGING → ERROR (SD Card detached during logging!)");
+                }
+            } else if (cardPresent && !sdOK) {
+                if (sd_mount()) {
+                    LOG_I(TAG, "SD Card physically inserted (CD=LOW) and mounted OK!");
+                } else {
+                    LOG_E(TAG, "SD Card physically inserted (CD=LOW) but mount FAILED!");
+                }
+            }
+        }
 
         // ════════════════════════════════════════════════════════════════════
         // 1. NON-BLOCKING BUTTON DEBOUNCE (50 ms sliding window)
@@ -1236,10 +1267,12 @@ static void vTaskHMIAndController(void *pvParameters) {
 
             // ── SELF_TEST: Verify all peripherals ───────────────────────────
             case SYS_SELF_TEST: {
-                if (!sdOK) {
-                    LOG_I(TAG, "Re-probing SD card...");
-                    sd_reinit();
-                    LOG_I(TAG, "SD Card re-init result: %s", sdOK ? "OK" : "FAIL");
+                if (sd_isCardPresent() && !sdOK) {
+                    LOG_I(TAG, "SD Card physically present — mounting...");
+                    sd_mount();
+                    LOG_I(TAG, "SD Card mount result: %s", sdOK ? "OK" : "FAIL");
+                } else if (!sd_isCardPresent() && sdOK) {
+                    sd_unmount();
                 }
                 // WBV sensor and SD card are BOTH mandatory for READY.
                 // BLE (HAV) connection is optional — logging continues without HAV.
@@ -1258,27 +1291,16 @@ static void vTaskHMIAndController(void *pvParameters) {
 
             // ── READY: Waiting for user to start logging ─────────────────────
             case SYS_READY:
-                // Auto re-probe SD card if it was marked unready but card was plugged in
-                if (!sdOK && (now - lastSdCheckMs >= 2000UL)) {
-                    lastSdCheckMs = now;
-                    sd_reinit();
-                    if (sdOK) {
-                        LOG_I(TAG, "SD card auto-detected and mounted OK!");
-                    }
-                }
-
                 if (buttonEvent) {
-                    if (!sdOK) {
-                        sd_reinit();
-                    }
-                    if (sdOK) {
+                    if (sd_isCardPresent() && sdOK) {
                         setSystemState(SYS_LOGGING);
                         LOG_I(TAG, "FSM: READY → LOGGING");
                         // Notify acquisition tasks (optional: use task notification)
                         if (hTaskWBV) xTaskNotify(hTaskWBV, 1UL, eSetBits);
                     } else {
                         setSystemState(SYS_ERROR);
-                        LOG_E(TAG, "FSM: Cannot start logging! Returning to ERROR.");
+                        LOG_E(TAG, "FSM: Cannot start logging (SD present=%d, mounted=%d)! Returning to ERROR.",
+                              (int)sd_isCardPresent(), (int)sdOK);
                     }
                 }
                 break;
@@ -1499,20 +1521,28 @@ static void runSelfTest() {
         }
     }
 
-    // SD Card Self-Test (with hardware mitigation for problematic modules)
+    // SD Card Self-Test with Hardware Card-Detect (GPIO 33, active-LOW)
+    pinMode(PIN_SD_CD, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(PIN_SD_CD), isrSDCardDetect, CHANGE);
+
     pinMode(PIN_SD_CS, OUTPUT);
     digitalWrite(PIN_SD_CS, HIGH);
     pinMode(PIN_SPI_MISO, INPUT_PULLUP); // Helps with long jumper wires
     
     SPI.begin(PIN_SPI_CLK, PIN_SPI_MISO, PIN_SPI_MOSI, PIN_SD_CS);
-    
-    // Try explicit 4 MHz first, fallback to 1 MHz if it fails
-    sdOK = SD.begin(PIN_SD_CS, SPI, 4000000);
-    if (!sdOK) {
-        LOG_W("INIT", "SD init failed at 4MHz, retrying at 1MHz...");
-        sdOK = SD.begin(PIN_SD_CS, SPI, 1000000);
+
+    if (sd_isCardPresent()) {
+        // Try explicit 4 MHz first, fallback to 1 MHz if it fails
+        sdOK = SD.begin(PIN_SD_CS, SPI, 4000000);
+        if (!sdOK) {
+            LOG_W("INIT", "SD init failed at 4MHz, retrying at 1MHz...");
+            sdOK = SD.begin(PIN_SD_CS, SPI, 1000000);
+        }
+        LOG_I("INIT", "SD Card physically present (CD=LOW) — init %s", sdOK ? "OK" : "FAIL");
+    } else {
+        sdOK = false;
+        LOG_W("INIT", "SD Card NOT present (CD=HIGH) — skipping SPI mount");
     }
-    LOG_I("INIT", "SD Card init %s", sdOK ? "OK" : "FAIL");
 
     // OLED Init
     oledOK = oled.begin(0x3C, true);
@@ -1682,7 +1712,7 @@ void setup() {
     // Set initial FSM state based on self-test results.
     // BLE connection is NOT required to transition to READY.
     // (BLE Receiver task connects asynchronously after scheduler starts.)
-    if (wbvSensorOK || sdOK) {
+    if (wbvSensorOK && sdOK) {
         setSystemState(SYS_READY);
         LOG_I("INIT", "FSM: INIT → READY (WBV OK, SD OK, BLE connecting in background)");
     } else {
